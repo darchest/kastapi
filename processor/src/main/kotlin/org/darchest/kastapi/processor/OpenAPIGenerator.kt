@@ -396,6 +396,7 @@ class OpenAPIGenerator: KastAPIGenerator() {
         "kotlin.Float", "kotlin.Double" -> NumberSchema()
         "kotlin.Boolean" -> BooleanSchema()
         "org.darchest.kastapi.ktor.utility.InMemoryFile" -> Schema<Any>().type("string").format("binary")
+        "org.darchest.kastapi.ktor.utility.UploadedFile" -> Schema<Any>().type("string").format("binary")
         "com.google.gson.JsonObject" -> ObjectSchema().additionalProperties(true)
         "com.google.gson.JsonArray" -> ArraySchema().items(StringSchema())
         else -> null

@@ -139,11 +139,19 @@ class KtorGenerator: KastAPIGenerator() {
             val args = mutableListOf<String>()
             val localByName = mutableMapOf<String, String>()
             val hasMultipart = endpoint.arguments.any { it.source == ParameterSource.Multipart }
+            val allWrappers = resolveWrappers(bundle, endpoint)
+            val apiClass = ClassName.bestGuess(bundle.cls.qualifiedName!!.asString())
+
+            if (hasMultipart) {
+                require(endpoint.arguments.none { it.source == ParameterSource.Body || it.source == ParameterSource.Form }) {
+                    "Multipart endpoints cannot also receive a body or form"
+                }
+                addStatement("val multipartResources = mutableListOf<%T>()", AutoCloseable::class)
+                beginControlFlow("try")
+            }
 
             if (endpoint.arguments.any { it.source == ParameterSource.Form }) {
                 addStatement("val form = call.%M()", receiveParametersMember)
-            } else if (hasMultipart) {
-                addStatement("val multipart = call.%M()", receiveMultipartMember)
             }
 
             endpoint.arguments.forEachIndexed { ind, arg ->
@@ -165,40 +173,6 @@ class KtorGenerator: KastAPIGenerator() {
                 }
             }
 
-            if (hasMultipart) {
-                addStatement("var part = multipart.readPart()")
-                beginControlFlow("while (part != null)")
-                beginControlFlow("when (part.name)")
-                endpoint.arguments.forEachIndexed { ind, arg ->
-                    if (arg.source != ParameterSource.Multipart)
-                        return@forEachIndexed
-
-                    val localName = "arg$ind"
-                    val argType = ClassName.bestGuess(arg.type)
-                    addStatement(
-                        "%S -> %L = %T.getMultipartParameter(part, %T::class)",
-                        arg.name,
-                        localName,
-                        ktorUtility,
-                        argType
-                    )
-                }
-                endControlFlow()
-                addStatement("part.dispose()")
-                addStatement("part = multipart.readPart()")
-                endControlFlow()
-            }
-
-            endpoint.arguments.forEachIndexed { ind, arg ->
-                if (arg.source != ParameterSource.Multipart || arg.canBeNull)
-                    return@forEachIndexed
-
-                val localName = "arg$ind"
-                beginControlFlow("if (%L == null)", localName)
-                addStatement("throw RuntimeException(%S)", "Missing required form parameter '${arg.name}'")
-                endControlFlow()
-            }
-
             val ctorArgs = constructorArguments(bundle, endpoint)
             var nextArgIndex = endpoint.arguments.size
             for (ctorArg in ctorArgs) {
@@ -213,13 +187,87 @@ class KtorGenerator: KastAPIGenerator() {
                 localByName[ctorArg.name] = localName
                 addStatement("val %L = %L", localName, parameterGetterCode(ctorArg))
             }
-
-            val allWrappers = resolveWrappers(bundle, endpoint)
-            val apiClass = ClassName.bestGuess(bundle.cls.qualifiedName!!.asString())
             val ctorCall = ctorArgs.joinToString(", ") { "${it.name} = ${localByName.getValue(it.name)}" }
+
+            if (hasMultipart) {
+                add("val api = ")
+                if (allWrappers.isEmpty()) beginControlFlow("run")
+                for (wrapper in allWrappers) {
+                    val wrapperName = wrapper.substringBefore('(')
+                    val params = if (wrapper.contains('(') && wrapper.endsWith(')'))
+                        wrapper.substringAfter('(').dropLast(1) else ""
+                    beginControlFlow("%L(%L).wrap", wrapperName, params)
+                }
+                addStatement("val instance = %T(%L)", apiClass, ctorCall)
+                addStatement("(instance as Any as? %T)?.beforeMultipart(call)", multipartPreflight)
+                addStatement("instance")
+                repeat(if (allWrappers.isEmpty()) 1 else allWrappers.size) { endControlFlow() }
+                addStatement("val multipart = call.%M()", receiveMultipartMember)
+                addStatement("var part = multipart.readPart()")
+                beginControlFlow("while (part != null)")
+                addStatement("val currentPart = part")
+                beginControlFlow("try")
+                beginControlFlow("when (currentPart.name)")
+                endpoint.arguments.forEachIndexed { ind, arg ->
+                    if (arg.source != ParameterSource.Multipart)
+                        return@forEachIndexed
+
+                    val localName = "arg$ind"
+                    val argType = ClassName.bestGuess(arg.type)
+                    beginControlFlow("%S ->", arg.name)
+                    beginControlFlow("if (%L != null)", localName)
+                    addStatement("throw IllegalArgumentException(%S)", "Duplicate multipart parameter '${arg.name}'")
+                    endControlFlow()
+                    beginControlFlow("val converted = %M(%T.IO)", withContextMember, dispatchers)
+                    addStatement(
+                        "val value = %T.getMultipartParameter(currentPart, %T::class)",
+                        ktorUtility,
+                        argType
+                    )
+                    addStatement("(value as Any? as? %T)?.let { multipartResources.add(it) }", AutoCloseable::class)
+                    addStatement("value")
+                    endControlFlow()
+                    addStatement(
+                        "%L = converted",
+                        localName
+                    )
+                    endControlFlow()
+                }
+                endControlFlow()
+                nextControlFlow("finally")
+                addStatement("currentPart.dispose()")
+                endControlFlow()
+                addStatement("part = multipart.readPart()")
+                endControlFlow()
+            }
+
+            endpoint.arguments.forEachIndexed { ind, arg ->
+                if (arg.source != ParameterSource.Multipart || arg.canBeNull)
+                    return@forEachIndexed
+
+                val localName = "arg$ind"
+                beginControlFlow("if (%L == null)", localName)
+                addStatement("throw RuntimeException(%S)", "Missing required form parameter '${arg.name}'")
+                endControlFlow()
+            }
+
             val fnCall = args.joinToString(", ")
 
-            if (allWrappers.isEmpty()) {
+            if (hasMultipart) {
+                if (allWrappers.isEmpty()) {
+                    addStatement("val result = api.%L(%L)", endpoint.fnName, fnCall)
+                } else {
+                    add("val result = ")
+                    for (wrapper in allWrappers) {
+                        val wrapperName = wrapper.substringBefore('(')
+                        val params = if (wrapper.contains('(') && wrapper.endsWith(')'))
+                            wrapper.substringAfter('(').dropLast(1) else ""
+                        beginControlFlow("%L(%L).wrap", wrapperName, params)
+                    }
+                    addStatement("api.%L(%L)", endpoint.fnName, fnCall)
+                    repeat(allWrappers.size) { endControlFlow() }
+                }
+            } else if (allWrappers.isEmpty()) {
                 addStatement("val api = %T(%L)", apiClass, ctorCall)
                 addStatement("val result = api.%L(%L)", endpoint.fnName, fnCall)
             } else {
@@ -258,6 +306,12 @@ class KtorGenerator: KastAPIGenerator() {
                     endpoint.codeOnSuccess ?: 200,
                     returnType
                 )
+            }
+
+            if (hasMultipart) {
+                nextControlFlow("finally")
+                addStatement("multipartResources.asReversed().forEach { resource -> runCatching { resource.close() }.onFailure { call.application.environment.log.warn(%S, it) } }", "Failed to clean up multipart resource")
+                endControlFlow()
             }
 
             endControlFlowWithProperties(endpoint.properties)
@@ -325,6 +379,9 @@ class KtorGenerator: KastAPIGenerator() {
     companion object {
         private val routeClass = ClassName("io.ktor.server.routing", "Route")
         private val ktorUtility = ClassName("org.darchest.kastapi.ktor.utility", "KtorUtility")
+        private val multipartPreflight = ClassName("org.darchest.kastapi.ktor.utility", "MultipartPreflight")
+        private val dispatchers = ClassName("kotlinx.coroutines", "Dispatchers")
+        private val withContextMember = MemberName("kotlinx.coroutines", "withContext")
 
         private val routeMember = MemberName("io.ktor.server.routing", "route")
         private val setKastApiPropertyMember = MemberName("org.darchest.kastapi.ktor.utility", "setKastApiProperty")

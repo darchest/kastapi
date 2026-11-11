@@ -11,6 +11,8 @@ import io.ktor.server.application.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.*
 import kotlin.reflect.KClass
 
@@ -22,8 +24,18 @@ typealias Responder = suspend (ApplicationCall, Int, Any) -> Unit
 
 class InMemoryFile(val name: String, val contentType: ContentType?, val data: ByteArray)
 
+/** A file backed by temporary storage and owned by the generated request handler. */
+class UploadedFile(val name: String, val path: Path, val size: Long) : AutoCloseable {
+    override fun close() { Files.deleteIfExists(path) }
+}
+
 interface Wrapper {
     suspend fun <T> wrap(block: suspend () -> T): T
+}
+
+/** Optional authorization before a multipart request body is consumed. */
+interface MultipartPreflight {
+    suspend fun beforeMultipart(call: ApplicationCall)
 }
 
 object KtorUtility {
