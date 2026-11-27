@@ -105,7 +105,7 @@ class KastApiProcessor(
 
             byCls[routeCls] = bundle
             allBundles += bundle
-            fillEndpoints(bundle)
+            fillEndpoints(bundle, resolver)
         }
 
         for (bundle in allBundles) {
@@ -141,10 +141,10 @@ class KastApiProcessor(
         return emptyList()
     }
 
-    private fun fillEndpoints(bundle: RoutesBundleInfo) {
-        for (fn in collectAllFunctions(bundle.cls)) {
-            val pair = getFnHttpMethodAndPath(fn) ?: continue
-            val (httpMethod, path) = pair
+    private fun fillEndpoints(bundle: RoutesBundleInfo, resolver: Resolver) {
+        for ((route, declarations) in collectEndpointFunctions(bundle.cls)) {
+            val (httpMethod, path) = route
+            val fn = declarations.first()
 
             val endpointInfo = EndpointInfo(
                 httpMethod,
@@ -171,7 +171,14 @@ class KastApiProcessor(
             endpointInfo.wrappers.addAll(getAddWrappersList(fn))
             endpointInfo.removedWrappers.addAll(getRemoveWrappersList(fn))
             endpointInfo.tags.addAll(getTagsList(fn))
-            endpointInfo.properties.addAll(getAddProperties(fn))
+            // An annotated override can supply its own properties and inherit others from the same method.
+            val properties = mutableMapOf<String, String>()
+            for (declaration in declarations.asReversed()) {
+                if (declaration == fn || resolver.overrides(fn, declaration)) {
+                    properties.putAll(getAddProperties(declaration))
+                }
+            }
+            endpointInfo.properties += properties.toList()
             endpointInfo.removeAllWrappers = hasRemoveAllWrappers(fn)
 
             for (param in fn.parameters) {
@@ -202,13 +209,26 @@ class KastApiProcessor(
         }
     }
 
-    private fun collectAllFunctions(c: KSClassDeclaration): Sequence<KSFunctionDeclaration> {
-        val own = c.getDeclaredFunctions()
+    private fun collectEndpointFunctions(cls: KSClassDeclaration): Map<Pair<String, String>, List<KSFunctionDeclaration>> {
+        val visited = mutableSetOf<KSClassDeclaration>()
+        val hierarchy = mutableListOf<KSClassDeclaration>()
+        fun visit(type: KSClassDeclaration) {
+            if (!visited.add(type)) return
+            // Reverse postorder puts each subtype before all its parents, even in a diamond.
+            val parents = type.superTypes.mapNotNull { it.resolve().declaration as? KSClassDeclaration }.toList()
+            parents.asReversed().forEach(::visit)
+            hierarchy += type
+        }
+        visit(cls)
 
-        val parents = c.superTypes
-            .mapNotNull { it.resolve().declaration as? KSClassDeclaration }
-
-        return own + parents.flatMap { collectAllFunctions(it) }
+        val functions = mutableMapOf<Pair<String, String>, MutableList<KSFunctionDeclaration>>()
+        for (type in hierarchy.asReversed()) {
+            for (fn in type.getDeclaredFunctions()) {
+                val route = getFnHttpMethodAndPath(fn) ?: continue
+                functions.getOrPut(route) { mutableListOf() }.add(fn)
+            }
+        }
+        return functions
     }
 
     private val annoToParameterSource = listOf(

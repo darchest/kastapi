@@ -314,7 +314,8 @@ class KtorGenerator: KastAPIGenerator() {
                 endControlFlow()
             }
 
-            endControlFlowWithProperties(endpoint.properties)
+            val codePath = "${apiClass.canonicalName}#${endpoint.fnName}"
+            endControlFlowWithProperties(endpoint.properties + ("codePath" to codePath))
         }
     }
 
